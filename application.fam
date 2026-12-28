@@ -1,7 +1,12 @@
-﻿App(
+App(
     appid="universal_tv_remote",
     name="TV Remote",
-    pkg_format="uf2",
-    fbw_target="all",
-    icon="universal_tv_remote.icon",
+    apptype=FlipperAppType.EXTERNAL,
+    entry_point="universal_tv_remote_app",
+    targets=["f7"],
+    stack_size=3 * 1024,
+    order=41,
+    sources=["universal_tv_remote.c"],
+    fap_libs=["infrared"],
+    fap_category="Infrared",
 )
