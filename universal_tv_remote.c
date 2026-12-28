@@ -52,7 +52,7 @@ typedef struct {
     uint8_t flash_cnt;
 } TVRemoteModel;
 
-/* ---- App context (passed to callbacks) ---- */
+/* ---- App context ---- */
 typedef struct {
     View*             view;
     ViewDispatcher*   dispatcher;
@@ -70,7 +70,7 @@ static uint8_t page_btns(uint8_t page, uint8_t* out, uint8_t max) {
     return n;
 }
 
-/* ---- IR send via infrared_send() directly ---- */
+/* ---- IR send ---- */
 static void ir_send_signal(const IRSignal* sig) {
     InfraredProtocol proto = infrared_get_protocol_by_name(sig->protocol);
     if(proto == InfraredProtocolUnknown) return;
@@ -84,10 +84,10 @@ static void ir_send_signal(const IRSignal* sig) {
     infrared_send(&msg, 1);
 }
 
-static void send_btn(const TVRemoteModel* model) {
-    if(model->btn_idx >= REMOTE_BUTTON_COUNT) return;
-    const RemoteButton* b = &remote_buttons[model->btn_idx];
-    uint8_t si = (model->sig_idx < b->sig_count) ? model->sig_idx : 0;
+static void send_btn(const TVRemoteModel* m) {
+    if(m->btn_idx >= REMOTE_BUTTON_COUNT) return;
+    const RemoteButton* b = &remote_buttons[m->btn_idx];
+    uint8_t si = (m->sig_idx < b->sig_count) ? m->sig_idx : 0;
     ir_send_signal(&b->signals[si]);
 }
 
@@ -162,7 +162,7 @@ static void draw_flash(Canvas* cv) {
     canvas_draw_str(cv, SCR_W - 14, HDR_H - 2, ">>>");
 }
 
-/* ---- Render callback ---- */
+/* ---- Render ---- */
 static void tv_render(Canvas* cv, void* ctx) {
     TVRemoteModel* m = (TVRemoteModel*)ctx;
     canvas_clear(cv);
@@ -192,7 +192,7 @@ static void tv_render(Canvas* cv, void* ctx) {
     draw_dots(cv, m->page);
 }
 
-/* ---- Navigation helpers (operate on model) ---- */
+/* ---- Navigation ---- */
 static void cursor_move(TVRemoteModel* m, int8_t dx, int8_t dy) {
     uint8_t indices[GRID_MAX];
     uint8_t n = page_btns(m->page, indices, GRID_MAX);
@@ -242,90 +242,96 @@ static void sig_cycle(TVRemoteModel* m, int8_t delta) {
     send_btn(m);
 }
 
-/* ---- Input callback ---- */
-static void tv_input(InputEvent* event, void* ctx) {
+/* ---- Input callback ----
+ * Momentum signature: bool (*)(InputEvent*, void*)
+ * Return true if event consumed, false to pass through.
+ */
+static bool tv_input(InputEvent* event, void* ctx) {
     TVRemoteApp* app = (TVRemoteApp*)ctx;
+    bool consumed = false;
 
     with_view_model(
         app->view, TVRemoteModel * m, {
 
         if(m->flash_cnt > 0) m->flash_cnt--;
 
-        switch(event->type) {
-        case InputTypeShort:
+        if(event->type == InputTypeShort || event->type == InputTypeRepeat ||
+           event->type == InputTypeLong) {
+
             switch(event->key) {
+
             case InputKeyOk:
-                send_btn(m);
-                m->flash_cnt = 5;
-                notification_message(app->notif, &sequence_single_vibro);
+                if(event->type == InputTypeShort) {
+                    send_btn(m);
+                    m->flash_cnt = 5;
+                    notification_message(app->notif, &sequence_single_vibro);
+                    consumed = true;
+                } else if(event->type == InputTypeLong) {
+                    send_all_variants(m->btn_idx);
+                    notification_message(app->notif, &sequence_blink_green_10);
+                    consumed = true;
+                } else { /* Repeat */
+                    send_btn(m);
+                    m->flash_cnt = 5;
+                    consumed = true;
+                }
                 break;
+
             case InputKeyUp:
-                cursor_move(m, 0, -1);
+                if(event->type == InputTypeShort || event->type == InputTypeRepeat) {
+                    cursor_move(m, 0, -1);
+                    consumed = true;
+                } else if(event->type == InputTypeLong) {
+                    page_change(m, -1);
+                    consumed = true;
+                }
                 break;
+
             case InputKeyDown:
-                cursor_move(m, 0, +1);
+                if(event->type == InputTypeShort || event->type == InputTypeRepeat) {
+                    cursor_move(m, 0, +1);
+                    consumed = true;
+                } else if(event->type == InputTypeLong) {
+                    page_change(m, +1);
+                    consumed = true;
+                }
                 break;
+
             case InputKeyLeft:
-                sig_cycle(m, -1);
+                if(event->type == InputTypeShort || event->type == InputTypeRepeat) {
+                    sig_cycle(m, -1);
+                    consumed = true;
+                } else if(event->type == InputTypeLong) {
+                    page_change(m, -1);
+                    consumed = true;
+                }
                 break;
+
             case InputKeyRight:
-                sig_cycle(m, +1);
+                if(event->type == InputTypeShort || event->type == InputTypeRepeat) {
+                    sig_cycle(m, +1);
+                    consumed = true;
+                } else if(event->type == InputTypeLong) {
+                    page_change(m, +1);
+                    consumed = true;
+                }
                 break;
+
             case InputKeyBack:
-                view_dispatcher_stop(app->dispatcher);
+                if(event->type == InputTypeShort) {
+                    view_dispatcher_stop(app->dispatcher);
+                    consumed = true;
+                }
                 break;
-            default: break;
-            }
-            break;
 
-        case InputTypeLong:
-            switch(event->key) {
-            case InputKeyOk:
-                send_all_variants(m->btn_idx);
-                notification_message(app->notif, &sequence_blink_green_10);
+            default:
                 break;
-            case InputKeyLeft:
-                page_change(m, -1);
-                break;
-            case InputKeyRight:
-                page_change(m, +1);
-                break;
-            case InputKeyUp:
-                page_change(m, -1);
-                break;
-            case InputKeyDown:
-                page_change(m, +1);
-                break;
-            default: break;
             }
-            break;
-
-        case InputTypeRepeat:
-            switch(event->key) {
-            case InputKeyOk:
-                send_btn(m);
-                m->flash_cnt = 5;
-                break;
-            case InputKeyUp:
-                cursor_move(m, 0, -1);
-                break;
-            case InputKeyDown:
-                cursor_move(m, 0, +1);
-                break;
-            case InputKeyLeft:
-                cursor_move(m, -1, 0);
-                break;
-            case InputKeyRight:
-                cursor_move(m, +1, 0);
-                break;
-            default: break;
-            }
-            break;
-
-        default: break;
         }
 
     }, true);
+
+    return consumed;
 }
 
 /* ---- Entry point ---- */
@@ -336,7 +342,7 @@ int32_t universal_tv_remote_app(void* p) {
     app->gui   = furi_record_open(RECORD_GUI);
     app->notif = furi_record_open(RECORD_NOTIFICATION);
 
-    /* Create view with model */
+    /* View + model */
     app->view = view_alloc();
     view_allocate_model(app->view, ViewModelTypeLocking, sizeof(TVRemoteModel));
 
@@ -352,13 +358,12 @@ int32_t universal_tv_remote_app(void* p) {
     view_set_input_callback(app->view, tv_input);
     view_set_context(app->view, app);
 
-    /* View dispatcher */
+    /* Dispatcher */
     app->dispatcher = view_dispatcher_alloc();
     view_dispatcher_attach_to_gui(app->dispatcher, app->gui, ViewDispatcherTypeFullscreen);
     view_dispatcher_add_view(app->dispatcher, 0, app->view);
     view_dispatcher_switch_to_view(app->dispatcher, 0);
 
-    /* Run */
     view_dispatcher_run(app->dispatcher);
 
     /* Cleanup */
