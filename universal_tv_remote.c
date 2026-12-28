@@ -2,17 +2,13 @@
  * Universal TV Remote for Flipper Zero
  * UI styled after Flipper's built-in Infrared Universal Remote
  *
- * Layout (128x64):
- *   [HDR: page name + signal counter]
- *   [POWER ] [  UP  ] [VOL+] [MUTE]
- *   [BACK  ] [< OK >] [VOL-] [CH+]
- *   [MENU  ] [ DOWN ] [CH-  ] [SRC]
- *
- * On OK press: overlay with brand cycling + progress bar
- * On long OK: brute-force all variants with animation
- * LEFT/RIGHT: cycle signal variants
- * UP/DOWN: navigate
- * BACK: exit
+ * Controls:
+ *   OK          - send signal + show brand overlay
+ *   OK (long)   - brute-force: cycle ALL protocol variants with animation
+ *   LEFT/RIGHT  - cycle protocol variants
+ *   UP/DOWN     - navigate cursor
+ *   UP/DOWN/LEFT/RIGHT (long) - change page
+ *   BACK        - exit
  */
 
 #include <furi.h>
@@ -32,8 +28,6 @@
 #define SCR_W       128
 #define SCR_H       64
 #define HDR_H       9
-
-/* Tick interval for animation (ms) */
 #define TICK_MS     80
 
 /* ---- View model ---- */
@@ -43,13 +37,11 @@ typedef struct {
     uint8_t btn_idx;
     uint8_t sig_idx;
 
-    /* Sending state */
     bool    sending;
-    bool    brute_force;       /* true = cycling all variants */
-    uint8_t send_idx;          /* current variant being sent */
-    uint8_t send_total;        /* total variants to try */
-    uint8_t anim_tick;         /* animation frame counter */
-    uint32_t last_send_ms;     /* timestamp of last send */
+    bool    brute_force;
+    uint8_t send_idx;
+    uint8_t send_total;
+    uint8_t anim_tick;
 } TVRemoteModel;
 
 /* ---- App context ---- */
@@ -84,7 +76,8 @@ static void ir_send_one(const IRSignal* sig) {
     infrared_send(&msg, 1);
 }
 
-/* ---- Drawing: Header ---- */
+/* ---- Drawing ---- */
+
 static void draw_hdr(Canvas* cv, uint8_t page, uint8_t sidx, uint8_t scnt) {
     canvas_set_color(cv, ColorBlack);
     canvas_draw_box(cv, 0, 0, SCR_W, HDR_H);
@@ -108,7 +101,6 @@ static void draw_hdr(Canvas* cv, uint8_t page, uint8_t sidx, uint8_t scnt) {
     canvas_draw_str(cv, (SCR_W - tw) / 2, HDR_H - 2, buf);
 }
 
-/* ---- Drawing: Button grid (Flipper-style rounded rects) ---- */
 #define GRID_COLS   4
 #define GRID_ROWS   3
 #define GRID_MAX    12
@@ -151,7 +143,6 @@ static void draw_grid(Canvas* cv, const TVRemoteModel* m) {
     }
 }
 
-/* ---- Drawing: Page dots ---- */
 static void draw_dots(Canvas* cv, uint8_t cur) {
     uint8_t dw = 3, gap = 2;
     uint8_t total_w = NUM_PAGES * (dw + gap) - gap;
@@ -167,19 +158,15 @@ static void draw_dots(Canvas* cv, uint8_t cur) {
     }
 }
 
-/* ---- Drawing: Sending overlay (Flipper universal remote style) ---- */
 static void draw_sending(Canvas* cv, const TVRemoteModel* m) {
-    /* Full screen black bg */
     canvas_set_color(cv, ColorBlack);
     canvas_draw_box(cv, 0, 0, SCR_W, SCR_H);
 
-    /* Rounded frame */
     canvas_set_color(cv, ColorWhite);
     elements_bold_rounded_frame(cv, 2, 2, SCR_W - 4, SCR_H - 4);
 
     canvas_set_font(cv, FontPrimary);
 
-    /* Title: button label */
     const char* btn_label = "SENDING";
     if(m->btn_idx < REMOTE_BUTTON_COUNT) {
         btn_label = remote_buttons[m->btn_idx].label;
@@ -187,20 +174,19 @@ static void draw_sending(Canvas* cv, const TVRemoteModel* m) {
     uint8_t lw = canvas_string_width(cv, btn_label);
     canvas_draw_str(cv, (SCR_W - lw) / 2, 14, btn_label);
 
-    /* Brand name - big, centered */
-    canvas_set_font(cv, FontPrimary);
     const char* brand = "???";
+    const char* proto = "IR";
     if(m->btn_idx < REMOTE_BUTTON_COUNT) {
         const RemoteButton* b = &remote_buttons[m->btn_idx];
         if(m->send_idx < b->sig_count) {
             brand = b->signals[m->send_idx].brand;
+            proto = b->signals[m->send_idx].protocol;
         }
     }
 
     uint8_t bw = canvas_string_width(cv, brand);
     canvas_draw_str(cv, (SCR_W - bw) / 2, 32, brand);
 
-    /* Progress bar */
     uint8_t bar_x = 8;
     uint8_t bar_y = 40;
     uint8_t bar_w = SCR_W - 16;
@@ -212,21 +198,12 @@ static void draw_sending(Canvas* cv, const TVRemoteModel* m) {
     }
     elements_progress_bar(cv, bar_x, bar_y, bar_w, progress);
 
-    /* Counter: "3/12" */
     canvas_set_font(cv, FontSecondary);
     char cnt[12];
     snprintf(cnt, sizeof(cnt), "%d/%d", m->send_idx + 1, m->send_total);
     uint8_t cw = canvas_string_width(cv, cnt);
     canvas_draw_str(cv, (SCR_W - cw) / 2, bar_y + bar_h + 9, cnt);
 
-    /* Protocol name small */
-    const char* proto = "IR";
-    if(m->btn_idx < REMOTE_BUTTON_COUNT) {
-        const RemoteButton* b = &remote_buttons[m->btn_idx];
-        if(m->send_idx < b->sig_count) {
-            proto = b->signals[m->send_idx].protocol;
-        }
-    }
     uint8_t pw = canvas_string_width(cv, proto);
     canvas_draw_str(cv, (SCR_W - pw) / 2, SCR_H - 5, proto);
 }
@@ -302,152 +279,151 @@ static void sig_cycle(TVRemoteModel* m, int8_t delta) {
     ir_send_one(&b->signals[m->sig_idx]);
 }
 
-/* ---- Start sending (enter overlay mode) ---- */
-static void start_sending(TVRemoteModel* m, bool brute) {
-    if(m->btn_idx >= REMOTE_BUTTON_COUNT) return;
-    const RemoteButton* b = &remote_buttons[m->btn_idx];
-
-    m->sending     = true;
-    m->brute_force = brute;
-    m->send_idx    = 0;
-    m->send_total  = brute ? b->sig_count : 1;
-    m->anim_tick   = 0;
-
-    /* Send first signal immediately */
-    ir_send_one(&b->signals[0]);
-    notification_message(
-        (NotificationApp*)m, &sequence_single_vibro);
-}
-
 /* ---- Tick: animate sending overlay ---- */
 static void tv_tick(void* ctx) {
     TVRemoteApp* app = (TVRemoteApp*)ctx;
+    TVRemoteModel* m = view_get_model(app->view);
 
-    with_view_model(app->view, TVRemoteModel * m, {
+    if(!m->sending) {
+        return;
+    }
 
-        if(!m->sending) return;
+    m->anim_tick++;
 
-        m->anim_tick++;
+    const RemoteButton* b = NULL;
+    if(m->btn_idx < REMOTE_BUTTON_COUNT) {
+        b = &remote_buttons[m->btn_idx];
+    }
 
-        const RemoteButton* b = NULL;
-        if(m->btn_idx < REMOTE_BUTTON_COUNT) {
-            b = &remote_buttons[m->btn_idx];
-        }
-        if(!b) { m->sending = false; return; }
+    if(!b) {
+        m->sending = false;
+        view_commit_model(app->view, false);
+        return;
+    }
 
-        if(m->brute_force) {
-            /* Cycle through all variants */
-            if(m->anim_tick >= 3) { /* every ~240ms move to next */
-                m->anim_tick = 0;
-                m->send_idx++;
-                if(m->send_idx >= b->sig_count) {
-                    /* Done - back to grid */
-                    m->sending = false;
-                    m->sig_idx = 0;
-                    notification_message(
-                        (NotificationApp*)app, &sequence_blink_green_10);
-                    return;
-                }
+    if(m->brute_force) {
+        if(m->anim_tick >= 3) {
+            m->anim_tick = 0;
+            m->send_idx++;
+            if(m->send_idx >= b->sig_count) {
+                m->sending = false;
+                m->sig_idx = 0;
+                notification_message(app->notif, &sequence_blink_green_10);
+            } else {
                 ir_send_one(&b->signals[m->send_idx]);
             }
-        } else {
-            /* Single send: show overlay for ~1.5s then return */
-            if(m->anim_tick >= 18) {
-                m->sending = false;
-                return;
-            }
         }
+    } else {
+        if(m->anim_tick >= 18) {
+            m->sending = false;
+        }
+    }
 
-    }, true);
+    view_commit_model(app->view, false);
 }
 
 /* ---- Input ---- */
 static bool tv_input(InputEvent* event, void* ctx) {
     TVRemoteApp* app = (TVRemoteApp*)ctx;
+    TVRemoteModel* m = view_get_model(app->view);
     bool consumed = false;
 
-    with_view_model(app->view, TVRemoteModel * m, {
-
-        /* If sending, any key cancels and returns to grid */
-        if(m->sending) {
-            if(event->type == InputTypeShort || event->type == InputTypeLong) {
-                m->sending = false;
-                consumed = true;
-
-                /* If BACK, also exit app */
-                if(event->key == InputKeyBack) {
-                    view_dispatcher_stop(app->dispatcher);
-                }
-                return;
+    /* If sending overlay is active, any key dismisses it */
+    if(m->sending) {
+        if(event->type == InputTypeShort || event->type == InputTypeLong) {
+            m->sending = false;
+            consumed = true;
+            if(event->key == InputKeyBack) {
+                view_dispatcher_stop(app->dispatcher);
             }
+            view_commit_model(app->view, false);
+            return consumed;
         }
+        return consumed;
+    }
 
-        if(event->type == InputTypeShort || event->type == InputTypeRepeat ||
-           event->type == InputTypeLong) {
+    /* Normal grid navigation */
+    if(event->type == InputTypeShort || event->type == InputTypeRepeat ||
+       event->type == InputTypeLong) {
 
-            switch(event->key) {
+        switch(event->key) {
 
-            case InputKeyOk:
-                if(event->type == InputTypeShort) {
-                    /* Send single signal + show overlay */
-                    start_sending(m, false);
-                    consumed = true;
-                } else if(event->type == InputTypeLong) {
-                    /* Brute force all variants */
-                    start_sending(m, true);
-                    consumed = true;
-                }
-                break;
-
-            case InputKeyUp:
-                if(event->type == InputTypeLong) {
-                    page_change(m, -1);
-                } else {
-                    cursor_move(m, 0, -1);
+        case InputKeyOk:
+            if(event->type == InputTypeShort) {
+                if(m->btn_idx < REMOTE_BUTTON_COUNT) {
+                    const RemoteButton* b = &remote_buttons[m->btn_idx];
+                    ir_send_one(&b->signals[m->sig_idx]);
+                    notification_message(app->notif, &sequence_single_vibro);
+                    m->sending     = true;
+                    m->brute_force = false;
+                    m->send_idx    = m->sig_idx;
+                    m->send_total  = 1;
+                    m->anim_tick   = 0;
                 }
                 consumed = true;
-                break;
-
-            case InputKeyDown:
-                if(event->type == InputTypeLong) {
-                    page_change(m, +1);
-                } else {
-                    cursor_move(m, 0, +1);
+            } else if(event->type == InputTypeLong) {
+                if(m->btn_idx < REMOTE_BUTTON_COUNT) {
+                    const RemoteButton* b = &remote_buttons[m->btn_idx];
+                    ir_send_one(&b->signals[0]);
+                    notification_message(app->notif, &sequence_single_vibro);
+                    m->sending     = true;
+                    m->brute_force = true;
+                    m->send_idx    = 0;
+                    m->send_total  = b->sig_count;
+                    m->anim_tick   = 0;
                 }
                 consumed = true;
-                break;
-
-            case InputKeyLeft:
-                if(event->type == InputTypeLong) {
-                    page_change(m, -1);
-                } else {
-                    sig_cycle(m, -1);
-                }
-                consumed = true;
-                break;
-
-            case InputKeyRight:
-                if(event->type == InputTypeLong) {
-                    page_change(m, +1);
-                } else {
-                    sig_cycle(m, +1);
-                }
-                consumed = true;
-                break;
-
-            case InputKeyBack:
-                if(event->type == InputTypeShort) {
-                    view_dispatcher_stop(app->dispatcher);
-                    consumed = true;
-                }
-                break;
-
-            default: break;
             }
+            break;
+
+        case InputKeyUp:
+            if(event->type == InputTypeLong) {
+                page_change(m, -1);
+            } else {
+                cursor_move(m, 0, -1);
+            }
+            consumed = true;
+            break;
+
+        case InputKeyDown:
+            if(event->type == InputTypeLong) {
+                page_change(m, +1);
+            } else {
+                cursor_move(m, 0, +1);
+            }
+            consumed = true;
+            break;
+
+        case InputKeyLeft:
+            if(event->type == InputTypeLong) {
+                page_change(m, -1);
+            } else {
+                sig_cycle(m, -1);
+            }
+            consumed = true;
+            break;
+
+        case InputKeyRight:
+            if(event->type == InputTypeLong) {
+                page_change(m, +1);
+            } else {
+                sig_cycle(m, +1);
+            }
+            consumed = true;
+            break;
+
+        case InputKeyBack:
+            if(event->type == InputTypeShort) {
+                view_dispatcher_stop(app->dispatcher);
+                consumed = true;
+            }
+            break;
+
+        default: break;
         }
+    }
 
-    }, true);
-
+    view_commit_model(app->view, false);
     return consumed;
 }
 
@@ -459,41 +435,34 @@ int32_t universal_tv_remote_app(void* p) {
     app->gui   = furi_record_open(RECORD_GUI);
     app->notif = furi_record_open(RECORD_NOTIFICATION);
 
-    /* View + model */
     app->view = view_alloc();
     view_allocate_model(app->view, ViewModelTypeLocking, sizeof(TVRemoteModel));
 
     TVRemoteModel* m = view_get_model(app->view);
-    m->page       = 0;
-    m->cursor     = 0;
-    m->btn_idx    = 0;  /* POWER */
-    m->sig_idx    = 0;
-    m->sending    = false;
+    m->page        = 0;
+    m->cursor      = 0;
+    m->btn_idx     = 0;
+    m->sig_idx     = 0;
+    m->sending     = false;
     m->brute_force = false;
-    m->send_idx   = 0;
-    m->send_total = 0;
-    m->anim_tick  = 0;
+    m->send_idx    = 0;
+    m->send_total  = 0;
+    m->anim_tick   = 0;
     view_commit_model(app->view, false);
 
     view_set_draw_callback(app->view, tv_render);
     view_set_input_callback(app->view, tv_input);
     view_set_context(app->view, app);
 
-    /* Dispatcher */
     app->dispatcher = view_dispatcher_alloc();
-    view_dispatcher_set_tick_event_callback(
-        app->dispatcher, tv_tick, TICK_MS);
-    view_dispatcher_set_custom_event_callback(
-        app->dispatcher, NULL);
+    view_dispatcher_set_tick_event_callback(app->dispatcher, tv_tick, TICK_MS);
 
-    view_dispatcher_attach_to_gui(
-        app->dispatcher, app->gui, ViewDispatcherTypeFullscreen);
+    view_dispatcher_attach_to_gui(app->dispatcher, app->gui, ViewDispatcherTypeFullscreen);
     view_dispatcher_add_view(app->dispatcher, 0, app->view);
     view_dispatcher_switch_to_view(app->dispatcher, 0);
 
     view_dispatcher_run(app->dispatcher);
 
-    /* Cleanup */
     view_dispatcher_remove_view(app->dispatcher, 0);
     view_free(app->view);
     view_dispatcher_free(app->dispatcher);
