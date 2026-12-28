@@ -1,0 +1,7 @@
+﻿App(
+    appid="universal_tv_remote",
+    name="TV Remote",
+    pkg_format="uf2",
+    fbw_target="all",
+    icon="universal_tv_remote.icon",
+)
